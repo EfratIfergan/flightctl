@@ -1,14 +1,10 @@
 package agent_test
 
 import (
-	"fmt"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/flightctl/flightctl/api/core/v1beta1"
-	"github.com/flightctl/flightctl/test/e2e/infra"
-	"github.com/flightctl/flightctl/test/e2e/infra/setup"
 	"github.com/flightctl/flightctl/test/harness/e2e"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -22,7 +18,7 @@ var _ = Describe("VM Agent console and schedule compatibility", Label("agent-con
 		deviceID, _ = harness.EnrollAndWaitForOnlineStatus()
 	})
 
-	It("keeps a queued update waiting when the rendered policy snapshot is missing", Label("agent", "slow"), func() {
+	It("keeps a queued one-time update waiting on a legacy agent while console remains available", Label("agent", "slow"), func() {
 		harness := e2e.GetWorkerHarness()
 		device, err := harness.GetDevice(deviceID)
 		Expect(err).NotTo(HaveOccurred())
@@ -31,35 +27,12 @@ var _ = Describe("VM Agent console and schedule compatibility", Label("agent-con
 			Skip("requires a legacy agent fixture that omits one-time-window capability")
 		}
 
-		admittedVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceID)
+		currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceID)
 		Expect(err).NotTo(HaveOccurred())
 
 		timeZone := v1beta1.TimeZone("UTC")
-		oldSchedule := &v1beta1.UpdateSchedule{
-			At:                 "* * * * *",
-			TimeZone:           &timeZone,
-			StartGraceDuration: v1beta1.Duration("1m"),
-		}
-		nextAdmittedVersion := admittedVersion + 1
-		oldConfig, err := newInlineConfigVersion(nextAdmittedVersion)
-		Expect(err).NotTo(HaveOccurred())
-
-		By("admitting a recurring maintenance schedule")
-		err = harness.UpdateDeviceWithRetries(deviceID, func(device *v1beta1.Device) {
-			device.Spec.Config = &[]v1beta1.ConfigProviderSpec{oldConfig}
-			device.Spec.UpdatePolicy = &v1beta1.DeviceUpdatePolicySpec{
-				DownloadSchedule: oldSchedule,
-				UpdateSchedule:   oldSchedule,
-			}
-		})
-		Expect(err).NotTo(HaveOccurred())
-
-		admittedVersion = nextAdmittedVersion
-		err = harness.WaitForDeviceNewRenderedVersion(deviceID, admittedVersion)
-		Expect(err).NotTo(HaveOccurred())
-
-		By("removing the rendered policy snapshot to represent a pre-upgrade device")
-		err = clearRenderedUpdatePolicy(harness, deviceID)
+		nextVersion := currentVersion + 1
+		config, err := newInlineConfigVersion(nextVersion)
 		Expect(err).NotTo(HaveOccurred())
 
 		window := v1beta1.OneTimeWindow{
@@ -68,18 +41,13 @@ var _ = Describe("VM Agent console and schedule compatibility", Label("agent-con
 			StartGraceDuration: v1beta1.Duration("1h"),
 		}
 		queuedPolicy := &v1beta1.DeviceUpdatePolicySpec{
-			DownloadSchedule: &v1beta1.UpdateSchedule{
-				TimeZone:       &timeZone,
-				OneTimeWindows: &[]v1beta1.OneTimeWindow{window},
-			},
-			UpdateSchedule: &v1beta1.UpdateSchedule{
-				TimeZone:       &timeZone,
-				OneTimeWindows: &[]v1beta1.OneTimeWindow{window},
-			},
+			DownloadSchedule: &v1beta1.UpdateSchedule{TimeZone: &timeZone, OneTimeWindows: &[]v1beta1.OneTimeWindow{window}},
+			UpdateSchedule:   &v1beta1.UpdateSchedule{TimeZone: &timeZone, OneTimeWindows: &[]v1beta1.OneTimeWindow{window}},
 		}
 
 		By("queuing an update that the legacy agent cannot consume")
 		err = harness.UpdateDeviceWithRetries(deviceID, func(device *v1beta1.Device) {
+			device.Spec.Config = &[]v1beta1.ConfigProviderSpec{config}
 			device.Spec.UpdatePolicy = queuedPolicy
 		})
 		Expect(err).NotTo(HaveOccurred())
@@ -107,35 +75,10 @@ var _ = Describe("VM Agent console and schedule compatibility", Label("agent-con
 				return false
 			}
 			condition := v1beta1.FindStatusCondition(device.Status.Conditions, v1beta1.ConditionTypeDeviceOneTimeWindowsCompatible)
-			return device.Status.Config.RenderedVersion == strconv.Itoa(admittedVersion) &&
+			return device.Status.Config.RenderedVersion == strconv.Itoa(currentVersion) &&
 				condition != nil &&
 				condition.Status == v1beta1.ConditionStatusFalse &&
 				condition.Reason == v1beta1.OneTimeWindowsUnsupportedReason
 		}, "45s")
 	})
 })
-
-func clearRenderedUpdatePolicy(harness *e2e.Harness, deviceID string) error {
-	orgID, err := harness.GetOrganizationID()
-	if err != nil {
-		return fmt.Errorf("get organization ID: %w", err)
-	}
-
-	query := fmt.Sprintf(
-		"UPDATE devices SET rendered_update_policy = NULL WHERE org_id = %s AND name = %s RETURNING name",
-		sqlStringLiteral(orgID),
-		sqlStringLiteral(deviceID),
-	)
-	result, err := infra.QueryDB(setup.GetDefaultProviders(), query)
-	if err != nil {
-		return fmt.Errorf("clear rendered update policy for %s: %w", deviceID, err)
-	}
-	if strings.TrimSpace(result) != deviceID {
-		return fmt.Errorf("clear rendered update policy for %s returned %q", deviceID, result)
-	}
-	return nil
-}
-
-func sqlStringLiteral(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
-}

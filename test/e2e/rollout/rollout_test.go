@@ -209,6 +209,60 @@ var _ = Describe("Rollout Policies", Label("rollout"), func() {
 			Expect(err).NotTo(HaveOccurred())
 			Expect(rolloutStatus.Message).To(ContainSubstring("timed out=1"))
 		})
+
+		It("When a rollout starts in an open long-grace window it should still honor the update timeout", Label("slow"), func() {
+			By("enrolling a device selected by the rollout")
+			err := tc.setupFleetAndDevices(ctx, 1, []map[string]string{{}})
+			Expect(err).NotTo(HaveOccurred())
+
+			Expect(tc.updateAppVersion(util.SleepAppTags.V2)).To(Succeed())
+			deviceSpec, err := tc.createDeviceSpec()
+			Expect(err).NotTo(HaveOccurred())
+			timeZone := api.TimeZone("UTC")
+			now := time.Now().UTC().Add(-1 * time.Minute)
+			openWindow := api.OneTimeWindow{
+				Date:               now.Format("2006-01-02"),
+				StartTime:          now.Format("15:04"),
+				StartGraceDuration: "2h",
+			}
+			deviceSpec.UpdatePolicy = &api.DeviceUpdatePolicySpec{
+				DownloadSchedule: &api.UpdateSchedule{
+					TimeZone:       &timeZone,
+					OneTimeWindows: &[]api.OneTimeWindow{openWindow},
+				},
+				UpdateSchedule: &api.UpdateSchedule{
+					TimeZone:       &timeZone,
+					OneTimeWindows: &[]api.OneTimeWindow{openWindow},
+				},
+			}
+
+			fleetSpec := createFleetSpecWithoutDeviceSelection(lo.ToPtr(api.Percentage(SuccessThreshold)), deviceSpec)
+			updateTimeout := "30s"
+			fleetSpec.RolloutPolicy.DefaultUpdateTimeout = &updateTimeout
+
+			Expect(auxSvcs).NotTo(BeNil(), "aux registry required for network failure test")
+			deviceHarness := tc.harnesses[0]
+			Expect(deviceHarness).NotTo(BeNil())
+			regHost, regPort := auxSvcs.Registry.Host, auxSvcs.Registry.Port
+			DeferCleanup(func() { _ = deviceHarness.FixNetworkFailure(regHost, regPort) })
+			Expect(deviceHarness.SimulateNetworkFailure(regHost, regPort)).To(Succeed())
+
+			By("starting the rollout while both activities are inside the open one-time window")
+			Expect(tc.harness.CreateOrUpdateTestFleet(fleetName, fleetSpec)).To(Succeed())
+			tc.harness.WaitForBatchStart(fleetName, 0)
+			deviceHarness.WaitForDeviceContents(tc.deviceIDs[0], "the admitted update should remain in progress while the registry is unavailable", func(device *api.Device) bool {
+				return e2e.ConditionExists(device, api.ConditionTypeDeviceUpdating, api.ConditionStatusTrue, string(api.UpdateStatePreparing)) ||
+					e2e.ConditionExists(device, api.ConditionTypeDeviceUpdating, api.ConditionStatusTrue, string(api.UpdateStateReadyToUpdate))
+			}, TIMEOUT)
+
+			By("waiting for the rollout timeout while the one-time grace period remains open")
+			rolloutStarted := time.Now()
+			tc.harness.WaitForFleetUpdateToFail(fleetName)
+			Expect(time.Since(rolloutStarted)).To(BeNumerically("<", 3*time.Minute))
+			rolloutStatus, err := tc.harness.GetRolloutStatus(fleetName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(rolloutStatus.Message).To(ContainSubstring("timed out=1"))
+		})
 	})
 
 	Context("Rollout Disruption Budget", Label("79649"), func() {

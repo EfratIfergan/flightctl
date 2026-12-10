@@ -1,6 +1,7 @@
 package agent_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -625,6 +626,125 @@ var _ = Describe("VM Agent behavior during updates", Label("agent-update"), func
 			Expect(expiredVersion).To(BeNumerically(">", activeVersion))
 		})
 
+		It("When recurring and overlapping one-time windows coexist it should admit work from the open one-time interval", Label("agent", "slow"), func() {
+			harness := e2e.GetWorkerHarness()
+			deviceNow, err := readDeviceClock(harness)
+			Expect(err).NotTo(HaveOccurred())
+
+			timeZone := v1beta1.TimeZone("UTC")
+			previous := deviceNow.UTC().Add(-24 * time.Hour)
+			recurringAt := v1beta1.CronExpression(fmt.Sprintf("0 0 %d %d *", previous.Day(), int(previous.Month())))
+			firstWindow := oneTimeWindowAt(deviceNow.Add(-5*time.Minute), "30m", nil)
+			overlappingWindow := oneTimeWindowAt(deviceNow.Add(5*time.Minute), "30m", nil)
+			schedule := &v1beta1.UpdateSchedule{
+				At:                 recurringAt,
+				StartGraceDuration: "1m",
+				TimeZone:           &timeZone,
+				OneTimeWindows:     &[]v1beta1.OneTimeWindow{firstWindow, overlappingWindow},
+			}
+
+			currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			nextVersion, err := harness.PrepareNextDeviceVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			config, err := newInlineConfigVersion(nextVersion)
+			Expect(err).NotTo(HaveOccurred())
+
+			By("applying a recurring schedule together with overlapping one-time windows")
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.Config = &[]v1beta1.ConfigProviderSpec{config}
+				device.Spec.UpdatePolicy = &v1beta1.DeviceUpdatePolicySpec{
+					DownloadSchedule: schedule,
+					UpdateSchedule:   schedule,
+				}
+			})
+			Expect(err).NotTo(HaveOccurred())
+
+			harness.WaitForDeviceContents(deviceId, "the submitted overlapping windows should remain in the device policy", func(device *v1beta1.Device) bool {
+				if device == nil || device.Spec == nil || device.Spec.UpdatePolicy == nil || device.Spec.UpdatePolicy.UpdateSchedule == nil {
+					return false
+				}
+				updateSchedule := device.Spec.UpdatePolicy.UpdateSchedule
+				return updateSchedule.At == recurringAt &&
+					updateSchedule.OneTimeWindows != nil &&
+					len(*updateSchedule.OneTimeWindows) == 2
+			}, TIMEOUT)
+
+			By("admitting the pending update from the active one-time interval while recurring work is closed")
+			Expect(harness.WaitForDeviceNewRenderedVersion(deviceId, nextVersion)).To(Succeed())
+			Expect(nextVersion).To(BeNumerically(">", currentVersion))
+		})
+
+		It("When a rendered one-time schedule is malformed it should fail closed without starting the update", Label("agent", "slow"), func() {
+			harness := e2e.GetWorkerHarness()
+			deviceNow, err := readDeviceClock(harness)
+			Expect(err).NotTo(HaveOccurred())
+
+			currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			nextVersion, err := harness.PrepareNextDeviceVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			config, err := newInlineConfigVersion(nextVersion)
+			Expect(err).NotTo(HaveOccurred())
+			window := oneTimeWindowAt(deviceNow.Add(time.Hour), "30m", nil)
+			timeZone := v1beta1.TimeZone("UTC")
+			policy := &v1beta1.DeviceUpdatePolicySpec{
+				DownloadSchedule: &v1beta1.UpdateSchedule{TimeZone: &timeZone, OneTimeWindows: &[]v1beta1.OneTimeWindow{window}},
+				UpdateSchedule:   &v1beta1.UpdateSchedule{TimeZone: &timeZone, OneTimeWindows: &[]v1beta1.OneTimeWindow{window}},
+			}
+
+			By("staging a valid future one-time schedule so the rendered device is available locally")
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.Config = &[]v1beta1.ConfigProviderSpec{config}
+				device.Spec.UpdatePolicy = policy
+			})
+			Expect(err).NotTo(HaveOccurred())
+			harness.EnsureDeviceContents(deviceId, "the future one-time schedule should remain queued", func(device *v1beta1.Device) bool {
+				return device != nil && device.Status != nil && device.Status.Config.RenderedVersion == strconv.Itoa(currentVersion)
+			}, "30s")
+
+			var desiredRaw string
+			Eventually(func() bool {
+				stdout, readErr := harness.VM.RunSSH([]string{"sudo", "cat", "/var/lib/flightctl/desired.json"}, nil)
+				if readErr != nil {
+					return false
+				}
+				desiredRaw = stdout.String()
+				return strings.Contains(desiredRaw, window.Date) && strings.Contains(desiredRaw, strconv.Itoa(nextVersion))
+			}, TIMEOUT, POLLING).Should(BeTrue(), "the valid rendered schedule should be present in desired.json")
+
+			originalDesired := desiredRaw
+			DeferCleanup(func() {
+				Expect(harness.WriteAgentFile("/var/lib/flightctl/desired.json", originalDesired)).To(Succeed())
+				Expect(harness.RestartFlightCtlAgent()).To(Succeed())
+			})
+
+			var desired map[string]any
+			Expect(json.Unmarshal([]byte(originalDesired), &desired)).To(Succeed())
+			spec, ok := desired["spec"].(map[string]any)
+			Expect(ok).To(BeTrue(), "desired.json should contain a spec object")
+			updatePolicy, ok := spec["updatePolicy"].(map[string]any)
+			Expect(ok).To(BeTrue(), "desired.json should contain updatePolicy")
+			updateSchedule, ok := updatePolicy["updateSchedule"].(map[string]any)
+			Expect(ok).To(BeTrue(), "desired.json should contain updateSchedule")
+			oneTimeWindows, ok := updateSchedule["oneTimeWindows"].([]any)
+			Expect(ok).To(BeTrue(), "desired.json should contain oneTimeWindows")
+			Expect(oneTimeWindows).NotTo(BeEmpty())
+			firstWindow, ok := oneTimeWindows[0].(map[string]any)
+			Expect(ok).To(BeTrue(), "oneTimeWindows should contain objects")
+			firstWindow["date"] = "not-a-date"
+
+			malformedDesired, err := json.Marshal(desired)
+			Expect(err).NotTo(HaveOccurred())
+			By("restarting the agent with malformed rendered schedule data")
+			Expect(harness.WriteAgentFile("/var/lib/flightctl/desired.json", string(malformedDesired))).To(Succeed())
+			Expect(harness.RestartFlightCtlAgent()).To(Succeed())
+			harness.WaitForAgentJournalToContain("the agent should report the rendered schedule parse failure", "Failed to sync persisted device version", "", 300, TIMEOUT, POLLING)
+			harness.EnsureDeviceContents(deviceId, "the malformed rendered schedule should not start the queued update", func(device *v1beta1.Device) bool {
+				return device != nil && device.Status != nil && device.Status.Config.RenderedVersion == strconv.Itoa(currentVersion)
+			}, "30s")
+		})
+
 		It("When an agent omits one-time-window capability it should block the rendered schedule", Label("agent", "slow"), func() {
 			harness := e2e.GetWorkerHarness()
 			device, err := harness.GetDevice(deviceId)
@@ -1090,6 +1210,74 @@ var _ = Describe("VM Agent behavior during updates", Label("agent-update"), func
 			By("moving to midnight inside the same one-time window")
 			Expect(setDeviceClock(harness, windowStart.Add(time.Minute))).To(Succeed())
 			Expect(harness.WaitForDeviceNewRenderedVersion(deviceId, nextVersion)).To(Succeed())
+		})
+
+		It("When the clock reaches the same date in the following year it should not authorize the one-time window again", Label("agent", "slow", "clock"), func() {
+			harness := e2e.GetWorkerHarness()
+			deviceNow, err := readDeviceClock(harness)
+			Expect(err).NotTo(HaveOccurred())
+
+			windowStart := deviceNow.UTC().Truncate(time.Minute).Add(5 * time.Minute)
+			window := oneTimeWindowAt(windowStart, "2m", nil)
+			timeZone := v1beta1.TimeZone("UTC")
+			schedule := &v1beta1.UpdateSchedule{
+				TimeZone:       &timeZone,
+				OneTimeWindows: &[]v1beta1.OneTimeWindow{window},
+			}
+
+			registerDeviceClockCleanup(harness)
+			By("admitting a pending update during the configured one-time interval")
+			Expect(setDeviceClock(harness, windowStart.Add(-2*time.Minute))).To(Succeed())
+			currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			firstVersion, err := harness.PrepareNextDeviceVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			firstConfig, err := newInlineConfigVersion(firstVersion)
+			Expect(err).NotTo(HaveOccurred())
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.Config = &[]v1beta1.ConfigProviderSpec{firstConfig}
+				device.Spec.UpdatePolicy = &v1beta1.DeviceUpdatePolicySpec{
+					DownloadSchedule: schedule,
+					UpdateSchedule:   schedule,
+				}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(setDeviceClock(harness, windowStart)).To(Succeed())
+			Expect(harness.WaitForDeviceNewRenderedVersion(deviceId, firstVersion)).To(Succeed())
+
+			By("queuing a second update after the one-time interval has ended")
+			Expect(setDeviceClock(harness, windowStart.Add(3*time.Minute))).To(Succeed())
+			secondVersion, err := harness.PrepareNextDeviceVersion(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			secondConfig, err := newInlineConfigVersion(secondVersion)
+			Expect(err).NotTo(HaveOccurred())
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.Config = &[]v1beta1.ConfigProviderSpec{secondConfig}
+				device.Spec.UpdatePolicy = &v1beta1.DeviceUpdatePolicySpec{
+					DownloadSchedule: schedule,
+					UpdateSchedule:   schedule,
+				}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			harness.EnsureDeviceContents(deviceId, "the second update should remain queued after the window ends", func(device *v1beta1.Device) bool {
+				return device != nil && device.Status != nil && device.Status.Config.RenderedVersion == strconv.Itoa(firstVersion)
+			}, "30s")
+			Eventually(func() bool {
+				stdout, readErr := harness.VM.RunSSH([]string{"sudo", "cat", "/var/lib/flightctl/desired.json"}, nil)
+				return readErr == nil && strings.Contains(stdout.String(), strconv.Itoa(secondVersion))
+			}, TIMEOUT, POLLING).Should(BeTrue(), "the agent must receive the second rendered version before the year jump")
+
+			By("advancing the device clock to the same date and time in the following year")
+			Expect(setDeviceClock(harness, windowStart.AddDate(1, 0, 0).Add(time.Minute))).To(Succeed())
+			Eventually(func() string {
+				version, readErr := readLocalRenderedVersion(harness)
+				if readErr != nil {
+					return ""
+				}
+				return version
+			}, "45s", POLLING).Should(Equal(strconv.Itoa(firstVersion)), "the one-time window must not recur in the following year")
+			Expect(firstVersion).To(BeNumerically(">", currentVersion))
+			Expect(secondVersion).To(BeNumerically(">", firstVersion))
 		})
 
 		It("When a per-window timezone spans a DST transition it should evaluate the local window correctly", Label("agent", "slow", "clock"), func() {
@@ -1633,4 +1821,23 @@ func nextTimezoneOffsetChange(from time.Time, location *time.Location) (time.Tim
 		}
 	}
 	return time.Time{}, false
+}
+
+func readLocalRenderedVersion(harness *e2e.Harness) (string, error) {
+	stdout, err := harness.VM.RunSSH([]string{"sudo", "cat", "/var/lib/flightctl/current.json"}, nil)
+	if err != nil {
+		return "", err
+	}
+	var device v1beta1.Device
+	if err := json.Unmarshal(stdout.Bytes(), &device); err != nil {
+		return "", err
+	}
+	if device.Metadata.Annotations == nil {
+		return "", fmt.Errorf("current.json has no metadata annotations")
+	}
+	version, ok := (*device.Metadata.Annotations)[v1beta1.DeviceAnnotationRenderedVersion]
+	if !ok {
+		return "", fmt.Errorf("current.json has no rendered version annotation")
+	}
+	return version, nil
 }
