@@ -357,6 +357,47 @@ var _ = Describe("cli operation", func() {
 			Expect(retrievedPolicy.UpdateSchedule.OneTimeWindows).To(HaveLen(1))
 			Expect((*retrievedPolicy.UpdateSchedule.OneTimeWindows)[0].Date).To(Equal(futureDate))
 		})
+
+		It("When a one-time window is expired it should remain visible through the declarative CLI", Label("client"), func() {
+			harness := e2e.GetWorkerHarness()
+			fleetName := "expired-one-time-cli-" + harness.GetTestIDFromContext()
+			fleet := fleetWithScheduleRoundTrip(fleetName, harness)
+			expiredDate := time.Now().UTC().AddDate(0, 0, -2).Format("2006-01-02")
+			policy := fleet.Spec.Template.Spec.UpdatePolicy
+			Expect(policy).NotTo(BeNil())
+			Expect(policy.DownloadSchedule).NotTo(BeNil())
+			Expect(policy.UpdateSchedule).NotTo(BeNil())
+
+			for _, schedule := range []*v1beta1.UpdateSchedule{policy.DownloadSchedule, policy.UpdateSchedule} {
+				schedule.At = ""
+				schedule.StartGraceDuration = ""
+				schedule.OneTimeWindows = &[]v1beta1.OneTimeWindow{{
+					Date:               expiredDate,
+					StartTime:          "04:00",
+					StartGraceDuration: "1h",
+					TimeZone:           schedule.TimeZone,
+				}}
+			}
+
+			fleetYAML, err := yaml.Marshal(&fleet)
+			Expect(err).NotTo(HaveOccurred())
+			out, err := harness.CLIWithStdin(string(fleetYAML), applyOperation, "-f", "-")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring("201 Created"))
+
+			out, err = harness.CLI("get", "fleet/"+fleetName, "-o", "yaml")
+			Expect(err).NotTo(HaveOccurred())
+			var retrievedFleet v1beta1.Fleet
+			Expect(yaml.Unmarshal([]byte(out), &retrievedFleet)).To(Succeed())
+			retrievedPolicy := retrievedFleet.Spec.Template.Spec.UpdatePolicy
+			Expect(retrievedPolicy).NotTo(BeNil())
+			Expect(retrievedPolicy.DownloadSchedule).NotTo(BeNil())
+			Expect(retrievedPolicy.DownloadSchedule.OneTimeWindows).To(HaveLen(1))
+			Expect((*retrievedPolicy.DownloadSchedule.OneTimeWindows)[0].Date).To(Equal(expiredDate))
+			Expect(retrievedPolicy.UpdateSchedule).NotTo(BeNil())
+			Expect(retrievedPolicy.UpdateSchedule.OneTimeWindows).To(HaveLen(1))
+			Expect((*retrievedPolicy.UpdateSchedule.OneTimeWindows)[0].Date).To(Equal(expiredDate))
+		})
 	})
 
 	Context("certificate generation per user", func() {

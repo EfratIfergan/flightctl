@@ -86,8 +86,35 @@ var _ = Describe("One-time maintenance window capability compatibility", Label("
 			assertOneTimeWindowCompatibility(harness, fixtureDeviceIDs[fixtureName], false, window)
 		}
 
-		By("removing one-time windows from the fleet policy")
 		recurringAt := v1beta1.CronExpression("0 3 * * 1")
+		recurringGrace := v1beta1.Duration("1h")
+		combinedPolicy := &v1beta1.DeviceUpdatePolicySpec{
+			DownloadSchedule: &v1beta1.UpdateSchedule{
+				At:                 recurringAt,
+				StartGraceDuration: recurringGrace,
+				TimeZone:           &timeZone,
+				OneTimeWindows:     &[]v1beta1.OneTimeWindow{window},
+			},
+			UpdateSchedule: &v1beta1.UpdateSchedule{
+				At:                 recurringAt,
+				StartGraceDuration: recurringGrace,
+				TimeZone:           &timeZone,
+				OneTimeWindows:     &[]v1beta1.OneTimeWindow{window},
+			},
+		}
+
+		By("combining recurring and one-time windows in the same fleet policy")
+		Expect(harness.CreateOrUpdateTestFleet(fleetName, fleetSelector, v1beta1.DeviceSpec{
+			UpdatePolicy: combinedPolicy,
+		})).To(Succeed())
+		assertOneTimeWindowCompatibility(harness, supportedDeviceID, true, window)
+		for _, fixtureName := range []string{"false", "missing", "unknown"} {
+			assertOneTimeWindowCompatibility(harness, fixtureDeviceIDs[fixtureName], false, window)
+		}
+		assertCombinedFleetRendering(harness, supportedDeviceID, fixtureDeviceIDs, recurringAt)
+		assertPartiallyBlockedFleetStatus(harness, fleetName)
+
+		By("removing one-time windows from the fleet policy")
 		recurringPolicy := &v1beta1.DeviceUpdatePolicySpec{
 			DownloadSchedule: &v1beta1.UpdateSchedule{TimeZone: &timeZone, At: recurringAt},
 			UpdateSchedule:   &v1beta1.UpdateSchedule{TimeZone: &timeZone, At: recurringAt},
@@ -152,6 +179,30 @@ func assertOneTimeWindowCompatibility(harness *e2e.Harness, deviceID string, sup
 	} else {
 		Expect(rendered.Spec.UpdatePolicy.DownloadSchedule.OneTimeWindows).To(BeNil())
 	}
+}
+
+func assertCombinedFleetRendering(harness *e2e.Harness, supportedDeviceID string, fixtureDeviceIDs map[string]string, recurringAt v1beta1.CronExpression) {
+	deviceIDs := append([]string{supportedDeviceID}, fixtureDeviceIDs["false"], fixtureDeviceIDs["missing"], fixtureDeviceIDs["unknown"])
+	for _, deviceID := range deviceIDs {
+		rendered := getRenderedDevice(harness, deviceID)
+		Expect(rendered.Spec).NotTo(BeNil())
+		Expect(rendered.Spec.UpdatePolicy).NotTo(BeNil())
+		Expect(rendered.Spec.UpdatePolicy.DownloadSchedule).NotTo(BeNil())
+		Expect(rendered.Spec.UpdatePolicy.DownloadSchedule.At).To(Equal(recurringAt))
+	}
+}
+
+func assertPartiallyBlockedFleetStatus(harness *e2e.Harness, fleetName string) {
+	addDevicesSummary := true
+	params := &v1beta1.GetFleetParams{AddDevicesSummary: &addDevicesSummary}
+	Eventually(func() bool {
+		response, err := harness.Client.GetFleetWithResponse(harness.Context, fleetName, params)
+		if err != nil || response == nil || response.JSON200 == nil || response.JSON200.Status == nil || response.JSON200.Status.DevicesSummary == nil {
+			return false
+		}
+		summary := response.JSON200.Status.DevicesSummary
+		return summary.Total == 4 && summary.UpdateStatus[string(v1beta1.DeviceUpdatedStatusOutOfDate)] >= 3
+	}, TIMEOUT, POLLING).Should(BeTrue(), "fleet aggregate status should report at least the three incompatible devices as out of date")
 }
 
 func getRenderedDevice(harness *e2e.Harness, deviceID string) *v1beta1.Device {

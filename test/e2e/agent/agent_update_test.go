@@ -983,6 +983,73 @@ var _ = Describe("VM Agent behavior during updates", Label("agent-update"), func
 			Expect(harness.WaitForDeviceNewRenderedVersion(deviceId, removedVersion)).To(Succeed())
 		})
 
+		It("When a running operation's one-time window is removed it should continue unaffected", Label("agent", "slow"), func() {
+			harness := e2e.GetWorkerHarness()
+			device, err := harness.GetDevice(deviceId)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(device.Status).NotTo(BeNil())
+			currentImage, err := util.NewImageReferenceFromString(device.Status.Os.Image)
+			Expect(err).NotTo(HaveOccurred())
+			targetImage := currentImage.WithTag(util.DeviceTags.V2).String()
+			if targetImage == device.Status.Os.Image {
+				targetImage = currentImage.WithTag(util.DeviceTags.V3).String()
+			}
+
+			deviceNow, err := readDeviceClock(harness)
+			Expect(err).NotTo(HaveOccurred())
+			activeWindow := oneTimeWindowAt(deviceNow.Add(-5*time.Minute), "30m", nil)
+			timeZone := v1beta1.TimeZone("UTC")
+			activeSchedule := &v1beta1.UpdateSchedule{
+				TimeZone:       &timeZone,
+				OneTimeWindows: &[]v1beta1.OneTimeWindow{activeWindow},
+			}
+
+			Expect(auxSvcs).NotTo(BeNil(), "auxiliary registry is required to hold the update in progress")
+			registryHost, registryPort := auxSvcs.Registry.Host, auxSvcs.Registry.Port
+			networkFailureActive := false
+			DeferCleanup(func() {
+				if networkFailureActive {
+					Expect(harness.FixNetworkFailure(registryHost, registryPort)).To(Succeed())
+				}
+			})
+			Expect(harness.SimulateNetworkFailure(registryHost, registryPort)).To(Succeed())
+			networkFailureActive = true
+
+			By("starting an OS update while its one-time window is open")
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.Os = &v1beta1.DeviceOsSpec{Image: targetImage}
+				device.Spec.UpdatePolicy = &v1beta1.DeviceUpdatePolicySpec{
+					DownloadSchedule: activeSchedule,
+					UpdateSchedule:   activeSchedule,
+				}
+			})
+			Expect(err).NotTo(HaveOccurred())
+			harness.WaitForDeviceContents(deviceId, "the OS update should remain in progress while the registry is unavailable", func(device *v1beta1.Device) bool {
+				return e2e.ConditionExists(device, v1beta1.ConditionTypeDeviceUpdating, v1beta1.ConditionStatusTrue, string(v1beta1.UpdateStatePreparing)) ||
+					e2e.ConditionExists(device, v1beta1.ConditionTypeDeviceUpdating, v1beta1.ConditionStatusTrue, string(v1beta1.UpdateStateReadyToUpdate))
+			}, TIMEOUT)
+
+			By("removing the one-time window while the OS update is running")
+			err = harness.UpdateDeviceWithRetries(deviceId, func(device *v1beta1.Device) {
+				device.Spec.UpdatePolicy = nil
+			})
+			Expect(err).NotTo(HaveOccurred())
+			harness.EnsureDeviceContents(deviceId, "removing the schedule must not cancel the running OS update", func(device *v1beta1.Device) bool {
+				return device != nil && device.Status != nil && device.Spec != nil && device.Spec.UpdatePolicy == nil &&
+					(e2e.ConditionExists(device, v1beta1.ConditionTypeDeviceUpdating, v1beta1.ConditionStatusTrue, string(v1beta1.UpdateStatePreparing)) ||
+						e2e.ConditionExists(device, v1beta1.ConditionTypeDeviceUpdating, v1beta1.ConditionStatusTrue, string(v1beta1.UpdateStateReadyToUpdate)))
+			}, "30s")
+
+			By("restoring registry access and allowing the running update to finish")
+			Expect(harness.FixNetworkFailure(registryHost, registryPort)).To(Succeed())
+			networkFailureActive = false
+			harness.WaitForDeviceContents(deviceId, "the running OS update should complete after its window is removed", func(device *v1beta1.Device) bool {
+				return device.Status != nil &&
+					device.Status.Os.Image == targetImage &&
+					device.Status.Updated.Status == v1beta1.DeviceUpdatedStatusUpToDate
+			}, LONGTIMEOUT)
+		})
+
 		It("When a one-time window reaches its exact start boundary it should admit queued work", Label("agent", "slow", "clock"), func() {
 			harness := e2e.GetWorkerHarness()
 			deviceNow, err := readDeviceClock(harness)
