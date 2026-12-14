@@ -35,17 +35,18 @@ type manager struct {
 	readWriter fileio.ReadWriter
 	dataDir    string
 
-	mu                 sync.Mutex
-	collectionMu       sync.Mutex
-	infoKeys           []string
-	customKeys         []string
-	collectionTimeout  time.Duration
-	collectionInterval time.Duration
-	collectionChanged  chan struct{}
-	runtimeCollectors  map[string]CollectorFn
-	collection         []*collector
-	now                func() time.Time
-	rng                *rand.Rand
+	mu                  sync.Mutex
+	collectionMu        sync.Mutex
+	infoKeys            []string
+	customKeys          []string
+	collectionTimeout   time.Duration
+	collectionInterval  time.Duration
+	collectionChanged   chan struct{}
+	runtimeCollectors   map[string]CollectorFn
+	collection          []*collector
+	now                 func() time.Time
+	rng                 *rand.Rand
+	capabilityOverrides capabilityOverrides
 
 	// gpus and kvm cache the collected GPU inventory and KVM availability. They
 	// are refreshed during the collection cycle rather than on every status
@@ -67,18 +68,19 @@ func NewManager(
 	collectionInterval util.Duration,
 ) *manager {
 	m := &manager{
-		exec:               exec,
-		readWriter:         readWriter,
-		dataDir:            dataDir,
-		infoKeys:           infoKeys,
-		customKeys:         customKeys,
-		collectionTimeout:  time.Duration(collectionTimeout),
-		collectionInterval: time.Duration(collectionInterval),
-		collectionChanged:  make(chan struct{}, 1),
-		runtimeCollectors:  make(map[string]CollectorFn),
-		now:                time.Now,
-		rng:                rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), //nolint:gosec // G404 - shuffling does not require crypto-strength randomness
-		log:                log,
+		exec:                exec,
+		readWriter:          readWriter,
+		dataDir:             dataDir,
+		infoKeys:            infoKeys,
+		customKeys:          customKeys,
+		collectionTimeout:   time.Duration(collectionTimeout),
+		collectionInterval:  time.Duration(collectionInterval),
+		collectionChanged:   make(chan struct{}, 1),
+		runtimeCollectors:   make(map[string]CollectorFn),
+		now:                 time.Now,
+		rng:                 rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())), //nolint:gosec // G404 - shuffling does not require crypto-strength randomness
+		capabilityOverrides: newCapabilityOverrides(log),
+		log:                 log,
 	}
 	m.rebuildCollectors()
 	return m
@@ -200,15 +202,24 @@ func (m *manager) Status(ctx context.Context, deviceStatus *v1beta1.DeviceStatus
 	m.applyGPU(&deviceStatus.SystemInfo)
 	m.applyKVM(&deviceStatus.SystemInfo)
 
-	oneTimeWindowsEligible := true
-	oneTimeWindowTimeZoneEligible := true
 	if deviceStatus.Capabilities == nil {
 		deviceStatus.Capabilities = &v1beta1.DeviceCapabilities{}
 	}
-	deviceStatus.Capabilities.OneTimeWindowsEligible = &oneTimeWindowsEligible
-	deviceStatus.Capabilities.OneTimeWindowTimeZoneEligible = &oneTimeWindowTimeZoneEligible
+	deviceStatus.Capabilities.OneTimeWindowsEligible = m.capabilityValue(
+		m.capabilityOverrides.oneTimeWindowsEligible,
+	)
+	deviceStatus.Capabilities.OneTimeWindowTimeZoneEligible = m.capabilityValue(
+		m.capabilityOverrides.oneTimeWindowTimeZoneEligible,
+	)
 
 	return nil
+}
+
+func (m *manager) capabilityValue(override capabilityOverride) *bool {
+	if override.configured {
+		return override.value
+	}
+	return boolPointer(true)
 }
 
 // Run starts periodic system info collection and stops when ctx is cancelled.

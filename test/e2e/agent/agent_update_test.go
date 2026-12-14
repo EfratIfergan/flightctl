@@ -747,12 +747,7 @@ var _ = Describe("VM Agent behavior during updates", Label("agent-update"), func
 
 		It("When an agent omits one-time-window capability it should block the rendered schedule", Label("agent", "slow"), func() {
 			harness := e2e.GetWorkerHarness()
-			device, err := harness.GetDevice(deviceId)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(device).NotTo(BeNil())
-			if device.Status != nil && device.Status.Capabilities != nil && device.Status.Capabilities.OneTimeWindowsEligible != nil {
-				Skip("requires a legacy agent fixture that omits one-time-window capability")
-			}
+			Expect(configureAgentCapabilityFixture(harness, capabilityFixtureMissing, capabilityFixtureSupported)).To(Succeed())
 
 			currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceId)
 			Expect(err).NotTo(HaveOccurred())
@@ -817,17 +812,16 @@ var _ = Describe("VM Agent behavior during updates", Label("agent-update"), func
 
 		It("When an agent lacks per-window timezone capability it should block timezone overrides", Label("agent", "slow"), func() {
 			harness := e2e.GetWorkerHarness()
-			device, err := harness.GetDevice(deviceId)
-			Expect(err).NotTo(HaveOccurred())
-			Expect(device).NotTo(BeNil())
-			if device.Status == nil || device.Status.Capabilities == nil ||
-				device.Status.Capabilities.OneTimeWindowsEligible == nil ||
-				!*device.Status.Capabilities.OneTimeWindowsEligible {
-				Skip("requires an agent that supports one-time windows")
-			}
-			if device.Status.Capabilities.OneTimeWindowTimeZoneEligible != nil {
-				Skip("requires an agent fixture without per-window timezone capability")
-			}
+			Expect(configureAgentCapabilityFixture(harness, capabilityFixtureSupported, capabilityFixtureMissing)).To(Succeed())
+
+			Eventually(func() bool {
+				device, err := harness.GetDevice(deviceId)
+				return err == nil && device != nil && device.Status != nil &&
+					device.Status.Capabilities != nil &&
+					device.Status.Capabilities.OneTimeWindowsEligible != nil &&
+					*device.Status.Capabilities.OneTimeWindowsEligible &&
+					device.Status.Capabilities.OneTimeWindowTimeZoneEligible == nil
+			}, TIMEOUT, POLLING).Should(BeTrue(), "the agent should report one-time windows support without per-window time zone support")
 
 			currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceId)
 			Expect(err).NotTo(HaveOccurred())

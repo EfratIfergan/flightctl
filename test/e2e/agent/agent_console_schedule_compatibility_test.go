@@ -20,12 +20,7 @@ var _ = Describe("VM Agent console and schedule compatibility", Label("agent-con
 
 	It("keeps a queued one-time update waiting on a legacy agent while console remains available", Label("agent", "slow"), func() {
 		harness := e2e.GetWorkerHarness()
-		device, err := harness.GetDevice(deviceID)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(device).NotTo(BeNil())
-		if device.Status != nil && device.Status.Capabilities != nil && device.Status.Capabilities.OneTimeWindowsEligible != nil {
-			Skip("requires a legacy agent fixture that omits one-time-window capability")
-		}
+		Expect(configureAgentCapabilityFixture(harness, capabilityFixtureMissing, capabilityFixtureSupported)).To(Succeed())
 
 		currentVersion, err := harness.GetCurrentDeviceRenderedVersion(deviceID)
 		Expect(err).NotTo(HaveOccurred())
